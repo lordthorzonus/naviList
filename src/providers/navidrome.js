@@ -330,32 +330,32 @@ async function getNativeToken(db) {
   }
 }
 
+// _end=1, not 0: Navidrome treats a limit of 0 as "no limit" and loads every song
+// (1.5-2 GB of memory for ~56k tracks) just to return the X-Total-Count header.
+function requestSongCount(base, token) {
+  return fetch(`${base}/api/song?_start=0&_end=1`, {
+    headers: { 'X-ND-Authorization': `Bearer ${token}` }
+  });
+}
+
 async function getNdTrackCount(db) {
   try {
     const token = await getNativeToken(db);
     if (!token) return null;
     const settings = getSettings(db);
     const base     = settings.navidrome_url?.replace(/\/$/, '');
-    const res      = await fetch(`${base}/api/song?_start=0&_end=0`, {
-      headers: { 'X-ND-Authorization': `Bearer ${token}` }
-    });
-    if (!res.ok) {
+    let res = await requestSongCount(base, token);
+    if (res.status === 401) {
       // Token may have expired — clear cache and retry once
-      if (res.status === 401) {
-        nativeTokenCache = { token: null, expiresAt: 0 };
-        const fresh = await getNativeToken(db);
-        if (!fresh) return null;
-        const retry = await fetch(`${base}/api/song?_start=0&_end=0`, {
-          headers: { 'X-ND-Authorization': `Bearer ${fresh}` }
-        });
-        if (!retry.ok) return null;
-        const count = retry.headers.get('x-total-count');
-        return count !== null ? parseInt(count, 10) : null;
-      }
-      return null;
+      await res.text();
+      nativeTokenCache = { token: null, expiresAt: 0 };
+      const fresh = await getNativeToken(db);
+      if (!fresh) return null;
+      res = await requestSongCount(base, fresh);
     }
     const count = res.headers.get('x-total-count');
-    return count !== null ? parseInt(count, 10) : null;
+    await res.text();   // an unread body keeps the connection from being reused
+    return res.ok && count !== null ? parseInt(count, 10) : null;
   } catch (e) {
     logger.warn('navidrome', `getNdTrackCount failed: ${e.message}`);
     return null;

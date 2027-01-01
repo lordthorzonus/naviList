@@ -322,7 +322,8 @@ router.post('/process-missing-artists', async (req, res) => {
 
 router.get('/status', (req, res) => {
   const trackCount   = db.prepare('SELECT COUNT(*) as c FROM tracks').get().c;
-  const lastSync     = db.prepare('SELECT MAX(synced_at) as s FROM tracks').get().s;
+  const lastSync     = getSyncStateFromDb('navidrome')?.last_run_at
+    ?? db.prepare('SELECT MAX(synced_at) as s FROM tracks').get().s;
   const tagCount = db.prepare('SELECT COUNT(DISTINCT artist_id) as c FROM artist_tags').get().c;
   res.json({
     running:         syncState.running,
@@ -350,6 +351,10 @@ function runLibrarySync(reason) {
     .then(result => {
       syncState.running    = false;
       syncState.lastResult = result;
+      if (result.ok) setSyncStateInDb('navidrome', {
+        last_synced_at: syncState.lastStarted, last_run_at: syncState.lastStarted,
+        status: 'ok', result: JSON.stringify(result)
+      });
       logger.info('sync', `library sync finished (${reason}) — ok: ${result.ok}`);
       if (result.ok) runDetached('spotify-library-rematch', () => require('../spotify').service.syncAll({ cachedOnly: true }));
       // Missing artists that just arrived can now appear in rules playlists.
@@ -414,17 +419,23 @@ function startAutoRefresh() {
   runExternalServiceSyncs();
 
   // ── 3. Every 5 min: lightweight track count poll ───────────────────────────
+  // Compared with Navidrome's own previous count, not the local row count: the
+  // native API count (/api/song) and what search3 returns can differ for good
+  // (55928 vs 55859 seen), and comparing them re-ran a full sync every poll.
+  // The startup sync covers changes made before the first poll.
+  let lastNdCount = null;
   setInterval(async () => {
     if (syncState.running) return;
     try {
-      const ndCount    = await navidrome.getNdTrackCount(db);
-      const localCount = db.prepare('SELECT COUNT(*) as c FROM tracks').get().c;
-      if (ndCount !== null && ndCount !== localCount) {
-        logger.info('sync', `nd-poll: count changed (local=${localCount}, nd=${ndCount}) — triggering sync`);
+      const ndCount = await navidrome.getNdTrackCount(db);
+      if (ndCount === null) return;
+      if (lastNdCount !== null && ndCount !== lastNdCount) {
+        logger.info('sync', `nd-poll: count changed (was=${lastNdCount}, nd=${ndCount}) — triggering sync`);
         runLibrarySync('track-count-change');
       } else {
-        logger.debug('sync', `nd-poll: no change (${localCount} tracks)`);
+        logger.debug('sync', `nd-poll: no change (${ndCount} tracks in Navidrome)`);
       }
+      lastNdCount = ndCount;
     } catch (e) {
       logger.warn('sync', `nd-poll failed: ${e.message}`);
     }

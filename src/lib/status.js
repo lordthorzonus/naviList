@@ -18,7 +18,8 @@ router.get('/api', async (req, res) => {
   const albumCount  = db.prepare('SELECT COUNT(DISTINCT album_id) as c FROM tracks').get().c;
   const artistCount = db.prepare('SELECT COUNT(DISTINCT artist_id) as c FROM tracks').get().c;
   const genreCount  = db.prepare('SELECT COUNT(DISTINCT genre) as c FROM tracks WHERE genre IS NOT NULL').get().c;
-  const lastSync    = db.prepare('SELECT MAX(synced_at) as s FROM tracks').get().s;
+  const lastSync    = db.prepare("SELECT last_run_at AS s FROM sync_state WHERE source = 'navidrome'").get()?.s
+    ?? db.prepare('SELECT MAX(synced_at) as s FROM tracks').get().s;
   const totalPlays  = db.prepare('SELECT COUNT(*) as c FROM play_history').get().c;
   const playsBySource = db.prepare(
     'SELECT source, COUNT(*) as c FROM play_history GROUP BY source'

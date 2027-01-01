@@ -446,6 +446,21 @@ async function syncLibrary(db) {
       bit_rate    = excluded.bit_rate,
       mbid        = COALESCE(excluded.mbid, tracks.mbid),
       synced_at   = excluded.synced_at
+    -- An unchanged track is not rewritten: rewriting all ~56k rows cost ~76 MB of disk writes per sync.
+    -- synced_at is therefore "last changed"; the last sync run is kept in sync_state ('navidrome').
+    WHERE tracks.title       IS NOT excluded.title
+       OR tracks.artist      IS NOT excluded.artist
+       OR tracks.artist_id   IS NOT excluded.artist_id
+       OR tracks.album       IS NOT excluded.album
+       OR tracks.album_id    IS NOT excluded.album_id
+       OR tracks.duration    IS NOT excluded.duration
+       OR tracks.year        IS NOT excluded.year
+       OR tracks.genre       IS NOT excluded.genre
+       OR tracks.play_count  IS NOT excluded.play_count
+       OR tracks.starred     IS NOT excluded.starred
+       OR tracks.user_rating IS NOT excluded.user_rating
+       OR tracks.bit_rate    IS NOT excluded.bit_rate
+       OR (excluded.mbid IS NOT NULL AND tracks.mbid IS NOT excluded.mbid)
   `);
 
   const checkExisting = db.prepare('SELECT id FROM tracks WHERE id = ?');
@@ -453,8 +468,9 @@ async function syncLibrary(db) {
   const upsertMany = db.transaction((tracks) => {
     for (const t of tracks) {
       const existing = checkExisting.get(t.id);
-      upsert.run({ ...t, syncedAt });
-      existing ? updated++ : inserted++;
+      const { changes } = upsert.run({ ...t, syncedAt });
+      if (!existing) inserted++;
+      else if (changes > 0) updated++;
       if (t.artistId && t.artist && !newArtistIds.has(t.artistId)) {
         const imgPath = path.join(IMAGE_DIR, `${t.artistId}.jpg`);
         if (!fs.existsSync(imgPath)) {
@@ -507,7 +523,7 @@ async function syncLibrary(db) {
   deleteStale();
 
   if (removed > 0) logger.info('navidrome', `removed ${removed} stale tracks`);
-  logger.info('navidrome', `sync complete — ${total} tracks (${inserted} new, ${updated} updated, ${removed} removed)`);
+  logger.info('navidrome', `sync complete — ${total} tracks (${inserted} new, ${updated} changed, ${total - inserted - updated} unchanged, ${removed} removed)`);
 
   // ── Close the loop: check if any 'sent' missing artists are now in the library
   if (inserted > 0) {

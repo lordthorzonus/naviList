@@ -17,9 +17,9 @@ const TIMEOUT  = 8000;
 
 // ── Core request ──────────────────────────────────────────────────────────────
 
-async function request(apiKey, method, params = {}) {
+async function request(apiKey, method, params = {}, { timeoutMs = TIMEOUT } = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   logger.debug('lastfm', `request: ${method} ${JSON.stringify(params)}`);
   try {
     const qs = new URLSearchParams({
@@ -31,7 +31,8 @@ async function request(apiKey, method, params = {}) {
 
     const res  = await fetch(`${BASE_URL}?${qs}`, { signal: controller.signal });
     const json = await res.json();
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${JSON.stringify(json)}`);
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}: ${JSON.stringify(json)}`),
+      { status: res.status, lastfmError: json?.error ?? null });
     return json;
   } finally {
     clearTimeout(timer);
@@ -247,16 +248,51 @@ async function getWeeklyTrackChart(apiKey, username) {
 
 // ── Ingestion adapter ─────────────────────────────────────────────────────────
 
+// History pages deep in a large library are slow, and a full import is ~800 pages:
+// one failed page used to discard the whole run, so temporary failures are retried.
+const HISTORY_TIMEOUT_MS       = 20000;
+const HISTORY_RETRY_DELAYS_MS  = [2000, 10000, 30000];
+// Last.fm error codes meaning "try again later": 8 backend failed, 11 service
+// offline, 16 temporary error, 29 rate limit exceeded.
+const TEMPORARY_LASTFM_ERRORS  = new Set([8, 11, 16, 29]);
+
+function isTemporaryFailure(e) {
+  if (e.name === 'AbortError' || e.name === 'TimeoutError') return true;   // our timeout
+  if (e.name === 'TypeError' || e.name === 'SyntaxError') return true;     // fetch failed / non-JSON proxy page
+  if (e.status >= 500 || e.status === 429) return true;
+  return TEMPORARY_LASTFM_ERRORS.has(e.lastfmError);
+}
+
+async function getRecentTracksPage(apiKey, params, retryDelaysMs) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const data = await request(apiKey, 'user.getRecentTracks', params, { timeoutMs: HISTORY_TIMEOUT_MS });
+      // An error body with HTTP 200 must not pass as the end of the history:
+      // the import would save a partial result and never fetch the rest.
+      if (data?.error) throw Object.assign(new Error(`Last.fm error ${data.error}: ${data.message}`), { lastfmError: data.error });
+      return data;
+    } catch (e) {
+      const delay = retryDelaysMs[attempt];
+      if (delay === undefined || !isTemporaryFailure(e)) throw e;
+      logger.warn('lastfm', `getRecentTracks page ${params.page} failed (${e.message}) — retry ${attempt + 1}/${retryDelaysMs.length} in ${delay / 1000}s`);
+      await new Promise(r => setTimeout(r, delay));
+    }
+  }
+}
+
 /**
  * Fetch all user scrobbles and return as NormalizedListen[].
  * Paginates through entire history. Stops when pages are exhausted or
  * when timestamps go below options.since.
  * credentials: { apiKey, username }
  * options.since: unix timestamp (null = fetch all)
+ * options.pageDelayMs / options.retryDelaysMs: pacing between pages and retry backoff
  */
 async function fetchListens(credentials, options = {}) {
   const { apiKey, username } = credentials;
-  const since  = options.since || null;
+  const since         = options.since || null;
+  const pageDelayMs   = options.pageDelayMs ?? 1000;
+  const retryDelaysMs = options.retryDelaysMs ?? HISTORY_RETRY_DELAYS_MS;
   const limit  = 200; // max per page
   const result = [];
   let page     = 1;
@@ -267,7 +303,7 @@ async function fetchListens(credentials, options = {}) {
     const params = { user: username, limit, page, extended: 0 };
     if (since) params.from = since + 1; // Last.fm 'from' is inclusive
 
-    const data   = await request(apiKey, 'user.getRecentTracks', params);
+    const data   = await getRecentTracksPage(apiKey, params, retryDelaysMs);
     const tracks = data?.recenttracks?.track;
     const attr   = data?.recenttracks?.['@attr'];
 
@@ -301,7 +337,7 @@ async function fetchListens(credentials, options = {}) {
     page++;
 
     // Throttle — 1 req/sec
-    if (!done) await new Promise(r => setTimeout(r, 1000));
+    if (!done) await new Promise(r => setTimeout(r, pageDelayMs));
   }
 
   return result;

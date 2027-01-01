@@ -102,4 +102,13 @@ function ingestListens(db, listens) {
   };
 }
 
-module.exports = { matchListens, deduplicateListens, writeListens, ingestListens };
+/**
+ * Newest played_at in a batch, or null for an empty batch.
+ * A loop, not Math.max(...): a full history (160k+ listens) exceeds the
+ * argument limit and throws "Maximum call stack size exceeded".
+ */
+function newestPlayedAt(listens) {
+  return listens.reduce((newest, l) => (newest === null || l.played_at > newest ? l.played_at : newest), null);
+}
+
+module.exports = { matchListens, deduplicateListens, writeListens, ingestListens, newestPlayedAt };

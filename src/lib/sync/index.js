@@ -8,7 +8,7 @@ const lastfm       = require('../../providers/lastfm');
 const listenbrainz = require('../../providers/listenbrainz');
 const lidarr       = require('../../providers/lidarr');
 const mb           = require('../../providers/musicbrainz');
-const { ingestListens } = require('../ingestion');
+const { ingestListens, newestPlayedAt } = require('../ingestion');
 const { getSettings: readSettings } = require('../../db/settings');
 const refresh      = require('../refresh');
 const { fillArtistMbids } = require('../artist_mbid');
@@ -139,9 +139,7 @@ async function runHistoryImport(source, fetchFn, credentials, force = false) {
 
     const listens  = await fetchFn(credentials, { since });
     const result   = ingestListens(db, listens);
-    const latestTs = listens.length > 0
-      ? Math.max(...listens.map(l => l.played_at))
-      : existing?.last_synced_at || null;
+    const latestTs = newestPlayedAt(listens) ?? existing?.last_synced_at ?? null;
 
     setSyncStateInDb(source, {
       last_synced_at: latestTs,
